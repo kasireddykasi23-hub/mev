@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.17;
+
+/// @title MEVGuard (Fixed) — commit-reveal protector (improved single-file version)
+/// @notice Improved single-file contract with safer ERC20 handling and clearer events for auditing tools.
+/// @dev This file inlines a minimal OpenZeppelin-like SafeERC20 and ReentrancyGuard so it remains a single .sol file.
+
+interface IERC20 {
+    function totalSupply() external view returns (uint256);
+    function balanceOf(address account) external view returns (uint256);
+    function allowance(address owner, address spender) external view returns (uint256);
+    function approve(address spender, uint256 amount) external returns (bool);
+    function transfer(address recipient, uint256 amount) external returns (bool);
+    function transferFrom(address sender, address recipient, uint256 amount) external returns (bool);
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event Approval(address indexed owner, address indexed spender, uint256 value);
+}
+
+/// @dev Minimal SafeERC20 utilities (safe wrappers around ERC20 that revert on false return)
+library SafeERC20 {
+    function _callOptionalReturn(IERC20 token, bytes memory data) private {
+        // We perform a low level call and verify success / returned data
+        (bool success, bytes memory returndata) = address(token).call(data);
+        require(success, "SafeERC20: low-level call failed");
+
+        if (returndata.length > 0) { // Return data is optional
+            // Tokens that return a bool will return 32 bytes
+            require(abi.decode(returndata, (bool)), "SafeERC20: ERC20 operation did not succeed");
+        }
+    }
+
+    function safeTransfer(IERC20 token, address to, uint256 value) internal {
+        _callOptionalReturn(token, abi.encodeWithSelector(token.transfer.selector, to, value));
+    }
+
+    function safeTransferFrom(IERC20 token, address from, address to, uint256 value) internal {
+        _callOptionalReturn(token, abi.encodeWithSelector(token.transferFrom.selector, from, to, value));
+    }
+
+    function safeApprove(IERC20 token, address spender, uint256 value) internal {
+        // safeApprove should only be used when setting an initial allowance, or resetting to zero.
+        // To change allowance more safely, first set it to 0 and then to the new value.
+        _callOptionalReturn(token, abi.encodeWithSelector(token.approve.selector, spender, value));
+    }
+
+    function safeIncreaseAllowance(IERC20 token, address spender, uint256 value) internal {
+        uint256 newAllowance = token.allowance(address(this), spender) + value;
+        _callOptionalReturn(token, abi.encodeWithSelector(token.approve.selector, spender, newAllowance));
+    }
+}
+
+/// @dev Minimal reentrancy guard (OpenZeppelin style)
+abstract contract ReentrancyGuard {
+    uint256 private _status;
+    constructor() { _status = 1; } // _NOT_ENTERED = 1
+    modifier nonReentrant() {
+        require(_status != 2, "ReentrancyGuard: reentrant call");
+        _status = 2; // _ENTERED = 2
+        _;
+        _status = 1;
+    }
+}
+
+/// Minimal interface for Uniswap-like router (commonly used method)
+interface IUniswapV2Router02 {
+    function swapExactTokensForTokensSupportingFeeOnTransferTokens(
+        uint amountIn,
+        uint amountOutMin,
+        address[] calldata path,
+        address to,
+        uint deadline
+    ) external;
+}
+
+/// @title MEVGuard (Fixed)
+contract MEVGuard is ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    address public owner;
+    IUniswapV2Router02 public router;
+
+    uint256 public minRevealDelay = 1;     // blocks (demo)
+    uint256 public maxRevealDelay = 10000; // blocks
+
+    struct Commitment {
+        address user;
+        uint40 blockNumber;
+        bool revealed;
+    }
+
+    mapping(bytes32 => Commitment) public commitments;
+
+    event Committed(address indexed user, bytes32 indexed commitHash, uint256 blockNumber);
+    event Revealed(address indexed user, bytes32 indexed commitHash, address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOutMin, address to);
+    event CommitCancelled(address indexed user, bytes32 indexed commitHash);
+    event RouterUpdated(address indexed by, address indexed newRouter);
+    event OwnerChanged(address indexed oldOwner, address indexed newOwner);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Only owner");
+        _;
+    }
+
+    constructor(address _router) {
+        require(_router != address(0), "zero router");
+        owner = msg.sender;
+        router = IUniswapV2Router02(_router);
+    }
+
+    /// @notice Update DEX router (owner only)
+    function setRouter(address _router) external onlyOwner {
+        require(_router != address(0), "zero address");
+        router = IUniswapV2Router02(_router);
+        emit RouterUpdated(msg.sender, _router);
+    }
+
+    /// @notice Transfer ownership
+    function changeOwner(address newOwner) external onlyOwner {
+        require(newOwner != address(0), "zero");
+        emit OwnerChanged(owner, newOwner);
+        owner = newOwner;
+    }
+
+    /// @notice Submit a commitment hash (keccak256 of reveal parameters).
+    /// @param commitHash keccak256(tokenIn, tokenOut, amountIn, amountOutMin, to, deadline, secret)
+    function commit(bytes32 commitHash) external {
+        require(commitHash != bytes32(0), "empty hash");
+        require(commitments[commitHash].user == address(0), "already committed");
+        commitments[commitHash] = Commitment({
+            user: msg.sender,
+            blockNumber: uint40(block.number),
+            revealed: false
+        });
+        emit Committed(msg.sender, commitHash, block.number);
+    }
+
+    /// @notice Reveal and execute the swap. The user must have approved this contract to transfer `amountIn` of tokenIn.
+    function reveal(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address to,
+        uint256 deadline,
+        bytes32 secret
+    ) external nonReentrant {
+        bytes32 commitHash = keccak256(abi.encodePacked(tokenIn, tokenOut, amountIn, amountOutMin, to, deadline, secret));
+        Commitment storage c = commitments[commitHash];
+        require(c.user != address(0), "commitment not found");
+        require(!c.revealed, "already revealed");
+        uint256 committedBlock = uint256(c.blockNumber);
+        require(block.number >= committedBlock + minRevealDelay, "too early to reveal");
+        require(block.number <= committedBlock + maxRevealDelay, "reveal expired");
+        require(c.user == msg.sender, "only committer");
+
+        // mark revealed early
+        c.revealed = true;
+
+        require(amountIn > 0, "amountIn zero");
+        require(tokenIn != address(0) && tokenOut != address(0), "zero token");
+
+        IERC20 token = IERC20(tokenIn);
+
+        // Pull tokens from user to contract (user must approve)
+        token.safeTransferFrom(msg.sender, address(this), amountIn);
+
+        // Use safe approve pattern: if allowance insufficient, set to 0 then approve amountIn
+        uint256 currentAllowance = token.allowance(address(this), address(router));
+        if (currentAllowance < amountIn) {
+            if (currentAllowance != 0) {
+                // reset to 0 first to be compatible with some ERC20 implementations
+                token.safeApprove(address(router), 0);
+            }
+            token.safeApprove(address(router), amountIn);
+        }
+
+        // Build simple path [tokenIn, tokenOut]
+        address[] memory path = new address[](2);
+        path[0] = tokenIn;
+        path[1] = tokenOut;
+
+        // Execute swap via router
+        router.swapExactTokensForTokensSupportingFeeOnTransferTokens(
+            amountIn,
+            amountOutMin,
+            path,
+            to,
+            deadline
+        );
+
+        emit Revealed(msg.sender, commitHash, tokenIn, tokenOut, amountIn, amountOutMin, to);
+    }
+
+    /// @notice Cancel a commitment before it's revealed.
+    function cancelCommit(bytes32 commitHash) external nonReentrant {
+        Commitment storage c = commitments[commitHash];
+        require(c.user != address(0), "not found");
+        require(!c.revealed, "already revealed");
+        require(c.user == msg.sender, "only committer");
+        delete commitments[commitHash];
+        emit CommitCancelled(msg.sender, commitHash);
+    }
+
+    /// @notice Emergency rescue of ERC20 tokens sent to contract (owner only)
+    function rescueERC20(address token, address to, uint256 amount) external onlyOwner {
+        require(to != address(0), "zero to");
+        IERC20(token).transfer(to, amount);
+    }
+
+    /// @notice Update reveal delay bounds (owner only)
+    function setDelayBounds(uint256 _min, uint256 _max) external onlyOwner {
+        require(_min <= _max, "min>max");
+        minRevealDelay = _min;
+        maxRevealDelay = _max;
+    }
+}
